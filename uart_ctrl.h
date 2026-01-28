@@ -19,7 +19,7 @@ void jsonCmdReceiveHandler(){
 													}
 												} break;
 										
-	case CMD_VELOCITY_CTRL:	if (jsonCmdReceive.containsKey("T") &&
+	case CMD_VELOCITY_CTRL:	if (jsonCmdReceive.containsKey("T") && // Linear and Angular Velocity
 														jsonCmdReceive.containsKey("L") &&
 														jsonCmdReceive.containsKey("A")){
 													if (jsonCmdReceive["L"].is<float>() &&
