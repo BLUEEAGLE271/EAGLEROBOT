@@ -40,9 +40,11 @@ void jsonCmdReceiveHandler(){
 												jsonCmdReceive["D"]);
         								Serial.println("PID Gains Updated!");
 												break;
+
 	case CMD_PWM_INPUT:		usePIDCompute = false;
 												heartbeatStopFlag = false;
 												lastCmdRecvTime = millis();
+												isMoving = false;
 												leftCtrl(jsonCmdReceive["L"]);
 												rightCtrl(jsonCmdReceive["R"]);
 												break;

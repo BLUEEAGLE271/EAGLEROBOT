@@ -9,7 +9,6 @@ float invSqrt(float x);
  ******************************************************************************/
 // #define S_SCL   33
 // #define S_SDA   32
-
 AK09918_err_type_t err;
 
 QMI8658 qmi8658_;

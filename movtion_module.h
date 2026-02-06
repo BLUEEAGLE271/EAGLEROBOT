@@ -7,6 +7,13 @@ float spd_rate_A = 1.0;
 float spd_rate_B = 1.0;
 bool heartbeatStopFlag = false;
 extern PIDController pidZ;
+float MAX_ANGULAR_RATE = 3.5; 
+float SMC_GAIN = 1; 
+float SMC_BOUNDARY = 1.3; 
+float MIN_PWM_MOVES = 90.0; // The measured friction threshold
+
+
+
 
 void movtionPinInit(){
   pinMode(AIN1, OUTPUT);
@@ -291,24 +298,143 @@ void rightCtrl(float pwmInputB){
   }
 }
 
+
+float sat(float error, float boundary) {
+    if (error > boundary) return 1.0;
+    if (error < -boundary) return -1.0;
+    return error / boundary;
+}
+
+float applyAngularFrictionComp(float effort) {
+    if (abs(effort) < 0.001) return 0.0; 
+
+    float direction = (effort > 0) ? 1.0 : -1.0;
+    float mag = abs(effort);
+
+    // Map: [0 ... 1] -> [90 ... 255]
+    float pwm_value = MIN_PWM_MOVES + (mag * (255.0 - MIN_PWM_MOVES));
+    
+    if (pwm_value > 255.0) pwm_value = 255.0;
+    return pwm_value * direction;
+}
+
+float compensateFriction(float effort, float deadzone_norm) {
+    // Deadband to prevent oscillation around exact zero
+    if (abs(effort) < 0.001) return 0.0;
+
+    // Add the static friction offset in the direction of motion
+    // If effort is 0.01, result becomes 0.01 + 0.35 = 0.36
+    float direction = (effort > 0)? 1.0 : -1.0;
+    return effort + (direction * deadzone_norm);
+}
+
+
+float compute_ISMC(float ref, float meas, float dt, ISMC_Config &cfg, ISMC_State &state) {
+    // 1. Compute Error
+    float error = ref - meas;
+
+    // 2. ISMC Initialization (One-shot)
+    // Ensures the system starts ON the sliding surface s=0
+    if (!state.is_initialized) {
+        state.integral_error = -error / cfg.lambda;
+        state.is_initialized = true;
+    }
+
+    // 3. Update Integral Term (Trapezoidal integration)
+    // Note: This is the integral of error used to form the SURFACE 's'
+    state.integral_error += error * dt;
+
+    // 4. Compute Sliding Surface 's'
+    float s = error + cfg.lambda * state.integral_error;
+
+    // 5. Power Rate Reaching Law
+    // Term 1: Power term |s|^alpha * sgn(s)
+    // Use saturation function for sgn(s) to reduce chattering
+    float sign_term;
+    if (s > cfg.boundary) sign_term = 1.0;
+    else if (s < -cfg.boundary) sign_term = -1.0;
+    else sign_term = s / cfg.boundary;
+
+    float power_term = pow(abs(s), cfg.alpha) * sign_term;
+    
+    // Term 2: Linear Damping (Optional but recommended)
+    float linear_term = s;
+
+    // Total Switching Control Effort
+    float u_sw = cfg.K_sw * power_term + cfg.K_damp * linear_term;
+
+    // 6. Equivalent Control (Feedforward) approximation
+    // If a model exists, u_eq = (1/b) * (dot_ref + a*v...). 
+    // Without a model, we rely on u_sw or add a simple proportional term.
+    float u_total = u_sw; 
+
+    // 7. Output Saturation (Hardware Limits)
+    if (u_total > 1.0) u_total = 1.0;
+    if (u_total < -1.0) u_total = -1.0;
+
+    return u_total;
+}
+
+
 void setGoalSpeed(float linear, float angular) {
+
   // setpoint_cmd_recv = millis();
     usePIDCompute = false;
+
+    if (abs(linear) < 0.001 && abs(angular) < 0.001) {
+        leftCtrl(0);
+        rightCtrl(0);
+        return; 
+    }
+    
+    float linear_pwm = linear * 255.0;
+
+    
+    float current_angular_rads = gz * 0.01745; //gz means the measured one
+
+    
+    float error = angular - current_angular_rads;
+
+    static unsigned long lastDebugTime = 0;
+    if (millis() - lastDebugTime > 10) {
+        lastDebugTime = millis();
+        
+        Serial.print("Target: "); Serial.print(angular);
+        Serial.print(" | Actual: "); Serial.print(current_angular_rads);
+        Serial.print(" | Error: "); Serial.println(error);
+        
+        // Optional: Print the SMC correction to see if it's "Kicking"
+        // Serial.print(" | SMC_Kick: "); Serial.println(SMC_GAIN * sat(error, SMC_BOUNDARY));
+    }
+
+    float u_eq = angular / MAX_ANGULAR_RATE;
+
+    float u_sw = SMC_GAIN * sat(error, SMC_BOUNDARY);
+
+    float angular_effort = u_eq + u_sw;
+
+    float angular_pwm = applyAngularFrictionComp(angular_effort);
+
+    float left_total  = linear_pwm - angular_pwm;
+    float right_total = linear_pwm + angular_pwm;
+
+
+    // --- 4. CLAMPING (Safety) ---
+    // Ensure we don't overflow the motor driver
+    if (left_total > 255.0) left_total = 255.0;
+    if (left_total < -255.0) left_total = -255.0;
+    if (right_total > 255.0) right_total = 255.0;
+    if (right_total < -255.0) right_total = -255.0;
+
+    // --- 5. EXECUTION ---
+    // No extra friction comp needed here; SMC handles it via the Gain.
     
 
-    float outputZ   = pidZ.compute(angular, gz*0.01745);
-    
-    float turnLinearVel = (angular + outputZ )*TRACK_WIDTH/2.0;
+    // 4. EXECUTE
+    leftCtrl(left_total * spd_rate_A);
+    rightCtrl(right_total * spd_rate_B);
+    //Serial.println(gz - angular)
 
-    if ( (turnLinearVel)> 1) turnLinearVel = 1;
-    if ( (turnLinearVel)< -1) turnLinearVel = -1;
-
-    float availableLinear = 1 - abs(turnLinearVel);
-    if (linear > availableLinear)  linear = availableLinear;
-    if (linear < -availableLinear) linear = -availableLinear;
-    Serial.println(turnLinearVel);
-    leftCtrl((linear - turnLinearVel) * 255 * spd_rate_A);
-    rightCtrl((linear + turnLinearVel) * 255 * spd_rate_B);
   }
 
 
