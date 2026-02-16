@@ -1,4 +1,5 @@
 #include "PID.h"
+#include <arduino.h>
 // switch parts
 int switch_pwm_A = 0;
 int switch_pwm_B = 0;
@@ -7,10 +8,60 @@ float spd_rate_A = 1.0;
 float spd_rate_B = 1.0;
 bool heartbeatStopFlag = false;
 extern PIDController pidZ;
-float MAX_ANGULAR_RATE = 3.5; 
-float SMC_GAIN = 1; 
+float MAX_ANGULAR_RATE = 3; 
+float SMC_GAIN = 0.6; 
 float SMC_BOUNDARY = 1.3; 
-float MIN_PWM_MOVES = 90.0; // The measured friction threshold
+float MIN_PWM_MOVES = 90.0;
+float MIN_PWM_LINEAR = 10.0;   // Deadband for Linear Motion
+float LINEAR_SLOPE   = 410.0;  // Calibrated from your 0.1 m/s test
+
+// NEW PARAMETER: LAMBDA
+// Controls how fast the steady-state error is eliminated.
+// Start with 2.0. If it fixes the error too slowly, increase to 4.0 or 5.0.
+float LAMBDA = 8.0; 
+
+// STATIC VARIABLES FOR INTEGRATION
+static float integral_error = 0.0;
+static unsigned long last_time_micros = 0;
+
+struct ISMC_Config {
+    float lambda;       // Bandwidth (Response speed)
+    float alpha;        // Power Rate (0.6-0.9 reduces chattering)
+    float K_sw;         // Switching Gain (Robustness)
+    float K_damp;       // Damping Gain (Stability)
+    float boundary;     // Boundary layer (Smoothness)
+    float deadzone_norm; // Normalized Friction Feedforward (0.0 to 1.0)
+};
+
+struct ISMC_State {
+    float integral_error;
+    bool is_initialized;
+    unsigned long last_time_us;
+};
+
+// --- Global Instantiation ---
+
+// 1. Angular Controller (Needs HIGH friction comp ~90 PWM)
+ISMC_Config config_ang = {
+   .lambda   = 4.0,   
+   .alpha    = 0.75,  
+   .K_sw     = 8.0,    // High gain to force turning
+   .K_damp   = 1.5,
+   .boundary = 0.2,
+   .deadzone_norm = 0.35 // ~90 PWM out of 255
+};
+ISMC_State state_ang = {0.0, false, 0};
+
+// 2. Linear Controller (Needs LOW friction comp ~20 PWM)
+ISMC_Config config_lin = {
+   .lambda   = 2.0,
+   .alpha    = 0.90,   // Higher alpha = smoother acceleration
+   .K_sw     = 3.0,    // Lower gain for gentle movements
+   .K_damp   = 1.0,
+   .boundary = 0.1,
+   .deadzone_norm = 0.08 // ~20 PWM out of 255
+};
+ISMC_State state_lin = {0.0, false, 0};
 
 
 
@@ -299,25 +350,6 @@ void rightCtrl(float pwmInputB){
 }
 
 
-float sat(float error, float boundary) {
-    if (error > boundary) return 1.0;
-    if (error < -boundary) return -1.0;
-    return error / boundary;
-}
-
-float applyAngularFrictionComp(float effort) {
-    if (abs(effort) < 0.001) return 0.0; 
-
-    float direction = (effort > 0) ? 1.0 : -1.0;
-    float mag = abs(effort);
-
-    // Map: [0 ... 1] -> [90 ... 255]
-    float pwm_value = MIN_PWM_MOVES + (mag * (255.0 - MIN_PWM_MOVES));
-    
-    if (pwm_value > 255.0) pwm_value = 255.0;
-    return pwm_value * direction;
-}
-
 float compensateFriction(float effort, float deadzone_norm) {
     // Deadband to prevent oscillation around exact zero
     if (abs(effort) < 0.001) return 0.0;
@@ -326,6 +358,31 @@ float compensateFriction(float effort, float deadzone_norm) {
     // If effort is 0.01, result becomes 0.01 + 0.35 = 0.36
     float direction = (effort > 0)? 1.0 : -1.0;
     return effort + (direction * deadzone_norm);
+}
+
+float applyAngularFrictionComp(float effort, float linear_cmd) {
+    if (abs(effort) < 0.001) return 0.0; 
+    
+    // --- THE FIX ---
+    // CASE 1: MOVING LINEARLY
+    // If the robot is moving (linear > 1%), the wheels are rolling.
+    // We DO NOT need a minimum kick. We rely purely on the SMC.
+    // This allows the SMC to output tiny corrections (e.g., PWM 5 or 10) 
+    // without "Chattering" (jumping to 90).
+    if (abs(linear_cmd) > 0.01) {
+        // Pure linear scaling: 0.1 effort -> 25.5 PWM
+        return effort * 255.0; 
+    } 
+
+    // CASE 2: STOPPED (PIVOT)
+    // We are fighting Static Friction. We MUST kick it.
+    // Maps 0.0 effort -> 90.0 PWM
+    float min_pwm = MIN_PWM_MOVES;
+    float output = min_pwm + (abs(effort) * (255.0 - min_pwm));
+    
+    // Restore direction
+    if (effort < 0) output = -output;
+    return output;
 }
 
 
@@ -375,68 +432,80 @@ float compute_ISMC(float ref, float meas, float dt, ISMC_Config &cfg, ISMC_State
     return u_total;
 }
 
+float sat(float error, float boundary) {
+    if (error > boundary) return 1.0;
+    if (error < -boundary) return -1.0;
+    return error / boundary;
+}
 
 void setGoalSpeed(float linear, float angular) {
-
-  // setpoint_cmd_recv = millis();
     usePIDCompute = false;
 
+    // 1. CALCULATE DT (Delta Time)
+    // Precise integration requires knowing how much time passed since the last loop.
+    unsigned long now = micros();
+    float dt = (now - last_time_micros) / 1000000.0; // Convert micros to seconds
+    last_time_micros = now;
+
+    // Safety: If dt is too large (e.g. first run or lag), clamp it to avoid integral spikes.
+    if (dt > 0.1 || dt < 0.0) dt = 0.0;
+    // 2. HARD STOP & RESET
+    // Crucial: Clear the "Memory" when the robot stops.
     if (abs(linear) < 0.001 && abs(angular) < 0.001) {
+        integral_error = 0.0;
         leftCtrl(0);
         rightCtrl(0);
         return; 
     }
-    
-    float linear_pwm = linear * 255.0;
 
-    
-    float current_angular_rads = gz * 0.01745; //gz means the measured one
-
-    
+    // 3. CALCULATE ERROR
+    float current_angular_rads = gz * 0.01745; 
     float error = angular - current_angular_rads;
 
-    static unsigned long lastDebugTime = 0;
-    if (millis() - lastDebugTime > 10) {
-        lastDebugTime = millis();
-        
-        Serial.print("Target: "); Serial.print(angular);
-        Serial.print(" | Actual: "); Serial.print(current_angular_rads);
-        Serial.print(" | Error: "); Serial.println(error);
-        
-        // Optional: Print the SMC correction to see if it's "Kicking"
-        // Serial.print(" | SMC_Kick: "); Serial.println(SMC_GAIN * sat(error, SMC_BOUNDARY));
-    }
+    // 4. UPDATE INTEGRAL SURFACE (Riemann Sum)
+    integral_error += error * dt;
 
+    // ANTI-WINDUP: 
+    // Prevent the integral from growing infinitely if the robot is physically stuck.
+    // Clamping to +/- 0.5 allows it to add up to 50% extra effort, but no more.
+    if (integral_error > 0.5) integral_error = 0.5;
+    if (integral_error < -0.5) integral_error = -0.5;
+
+    // 5. CALCULATE SLIDING SURFACE 's'
+    // This is the Integral Sliding Surface equation.
+    float s = error + (LAMBDA * integral_error);
+
+    // 6. CONTROL LAW
     float u_eq = angular / MAX_ANGULAR_RATE;
+    
+    // Note: We saturate based on 's', not 'error'
+    float u_sw = SMC_GAIN * sat(s, SMC_BOUNDARY); 
+    
+    float angular_effort = u_eq + u_sw; 
 
-    float u_sw = SMC_GAIN * sat(error, SMC_BOUNDARY);
+    // 7. FRICTION MAP & OUTPUT
+    float angular_pwm = applyAngularFrictionComp(angular_effort, linear);
+    float linear_pwm = 0.0;
+    if (abs(linear) > 0.001) {
+        float min_pwm_linear = 10.0;
+        // Formula: min_offset + (remaining_range * command)
+        linear_pwm = min_pwm_linear + (abs(linear) * (255.0 - min_pwm_linear));
+        if (linear < 0) linear_pwm = -linear_pwm;
+    }
+    
 
-    float angular_effort = u_eq + u_sw;
-
-    float angular_pwm = applyAngularFrictionComp(angular_effort);
 
     float left_total  = linear_pwm - angular_pwm;
     float right_total = linear_pwm + angular_pwm;
 
-
-    // --- 4. CLAMPING (Safety) ---
-    // Ensure we don't overflow the motor driver
     if (left_total > 255.0) left_total = 255.0;
     if (left_total < -255.0) left_total = -255.0;
     if (right_total > 255.0) right_total = 255.0;
     if (right_total < -255.0) right_total = -255.0;
 
-    // --- 5. EXECUTION ---
-    // No extra friction comp needed here; SMC handles it via the Gain.
-    
-
-    // 4. EXECUTE
     leftCtrl(left_total * spd_rate_A);
     rightCtrl(right_total * spd_rate_B);
-    //Serial.println(gz - angular)
-
-  }
-
+}
 
 void pidControllerCompute() {
   if (!usePIDCompute) {
@@ -508,7 +577,7 @@ void rosCtrl(float rosX, float rosZ) {
 }
 
 void heartBeatCtrl() {
-  if (currentTimeMillis - lastCmdRecvTime > HEART_BEAT_DELAY) {
+  if (currentTimeMillis - lastCmdRecvTime > 1000 /*HEART_BEAT_DELAY*/) {
     if (!heartbeatStopFlag) {
       heartbeatStopFlag = true;
       setGoalSpeed(0, 0);

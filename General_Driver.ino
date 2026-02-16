@@ -71,44 +71,7 @@ StaticJsonDocument<512> jsonInfoHttp;
 
 PIDController pidZ(0.0, 0.0, 0.0);
 
-struct ISMC_Config {
-    float lambda;       // Bandwidth (Response speed)
-    float alpha;        // Power Rate (0.6-0.9 reduces chattering)
-    float K_sw;         // Switching Gain (Robustness)
-    float K_damp;       // Damping Gain (Stability)
-    float boundary;     // Boundary layer (Smoothness)
-    float deadzone_norm; // Normalized Friction Feedforward (0.0 to 1.0)
-};
 
-struct ISMC_State {
-    float integral_error;
-    bool is_initialized;
-    unsigned long last_time_us;
-};
-
-// --- Global Instantiation ---
-
-// 1. Angular Controller (Needs HIGH friction comp ~90 PWM)
-ISMC_Config config_ang = {
-   .lambda   = 4.0,   
-   .alpha    = 0.75,  
-   .K_sw     = 8.0,    // High gain to force turning
-   .K_damp   = 1.5,
-   .boundary = 0.2,
-   .deadzone_norm = 0.35 // ~90 PWM out of 255
-};
-ISMC_State state_ang = {0.0, false, 0};
-
-// 2. Linear Controller (Needs LOW friction comp ~20 PWM)
-ISMC_Config config_lin = {
-   .lambda   = 2.0,
-   .alpha    = 0.90,   // Higher alpha = smoother acceleration
-   .K_sw     = 3.0,    // Lower gain for gentle movements
-   .K_damp   = 1.0,
-   .boundary = 0.1,
-   .deadzone_norm = 0.08 // ~20 PWM out of 255
-};
-ISMC_State state_lin = {0.0, false, 0};
 
 
 void moduleType_RoArmM2() {
@@ -268,11 +231,7 @@ void setup() {
   missionPlay("boot", 1);
 }
 
-if (!state_lin.is_initialized) {
-    // Force s = 0 -> integral = -error / lambda
-    state_lin.integral_error = -(target_v - current_v) / config_lin.lambda;
-    state_lin.is_initialized = true;
-}
+
 
 void loop() {
   serialCtrl();
@@ -304,6 +263,7 @@ void loop() {
   updateIMUData();
 
   if (isMoving && !heartbeatStopFlag) {
+      
       setGoalSpeed(targetLinearVelocity, targetAngularVelocity);
   } else {
       //setGoalSpeed(0, 0);
